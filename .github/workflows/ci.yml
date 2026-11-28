@@ -1,0 +1,53 @@
+name: ci
+on:
+  push: { branches: [main] }
+  pull_request:
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: { POSTGRES_USER: kalpix, POSTGRES_PASSWORD: ci-only, POSTGRES_DB: kalpix_ci }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U kalpix" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version-file: .nvmrc, cache: pnpm }
+      - name: CI environment file (throwaway values only)
+        run: |
+          cp .env.example .env
+          sed -i 's#^DATABASE_URL=.*#DATABASE_URL=postgresql://kalpix:ci-only@localhost:5432/kalpix_ci#' .env
+          sed -i 's#^AUTH_SECRET=.*#AUTH_SECRET=ci-only-secret-0123456789abcdef0123456789#' .env
+          sed -i 's#^SEED_OWNER_EMAIL=.*#SEED_OWNER_EMAIL=owner@ci.local#' .env
+          sed -i 's#^SEED_OWNER_PASSWORD=.*#SEED_OWNER_PASSWORD=Ci-Owner-Pass-2026!#' .env
+          # Offline, deterministic discovery, research and qualification: CI never calls Overpass/Nominatim or websites.
+          sed -i 's#^DISCOVERY_PROVIDER=.*#DISCOVERY_PROVIDER=mock#' .env
+          grep -q '^DISCOVERY_PROVIDER=mock' .env || echo 'DISCOVERY_PROVIDER=mock' >> .env
+          sed -i 's#^RESEARCH_PROVIDER=.*#RESEARCH_PROVIDER=mock#' .env
+          grep -q '^RESEARCH_PROVIDER=mock' .env || echo 'RESEARCH_PROVIDER=mock' >> .env
+          # Qualification AI uses the MOCK model only: CI never calls Ollama or Gemini.
+          sed -i 's#^QUALIFICATION_AI_PROVIDER=.*#QUALIFICATION_AI_PROVIDER=mock#' .env
+          grep -q '^QUALIFICATION_AI_PROVIDER=mock' .env || echo 'QUALIFICATION_AI_PROVIDER=mock' >> .env
+          # CRM defaults pinned for the CRM e2e (promotion tiers, stale threshold). No outbound messaging exists.
+          sed -i 's#^CRM_STALE_DAYS=.*#CRM_STALE_DAYS=14#' .env
+          grep -q '^CRM_STALE_DAYS=14' .env || echo 'CRM_STALE_DAYS=14' >> .env
+          sed -i 's#^CRM_PROMOTE_TIERS=.*#CRM_PROMOTE_TIERS=hot,warm#' .env
+          grep -q '^CRM_PROMOTE_TIERS=hot,warm' .env || echo 'CRM_PROMOTE_TIERS=hot,warm' >> .env
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm db:generate
+      - run: pnpm verify
+      - run: pnpm db:check
+      - run: pnpm db:deploy
+      - run: pnpm db:seed
+      - name: Worker integration tests (real PostgreSQL, mock provider)
+        run: pnpm -F @kalpix/worker test:integration
+      - run: pnpm build
+      - name: End-to-end smoke, MFA, discovery, research, qualification and CRM tests
+        run: |
+          pnpm start &
+          npx wait-on http://localhost:3000/login --timeout 60000
+          pnpm e2e
